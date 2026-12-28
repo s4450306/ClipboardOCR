@@ -1,0 +1,7 @@
+api_key.txt
+output.txt
+build/
+dist/
+*.spec
+__pycache__/
+*.exe

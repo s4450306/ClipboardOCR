@@ -1,0 +1,121 @@
+"""剪貼簿圖片 → Gemini OCR → 剪貼簿 + output.txt"""
+import io
+import re
+import sys
+from pathlib import Path
+
+import pyperclip
+from google import genai
+from google.genai import errors, types
+from PIL import Image, ImageGrab
+
+# 打包成 exe 後以 exe 所在資料夾為準，否則以程式檔所在資料夾為準
+BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+KEY_FILE = BASE_DIR / "api_key.txt"
+OUTPUT_FILE = BASE_DIR / "output.txt"
+
+PROMPT = (
+    "請將圖片中的所有文字完整轉錄出來。保留原本的語言、繁簡字體、換行與排版順序，"
+    "不要翻譯、不要摘要、不要加任何說明或 Markdown 標記。"
+    "如果圖片中沒有文字，只回覆 [NO_TEXT]。"
+)
+
+# 名稱含這些字的模型不是用來做一般圖片辨識
+EXCLUDE = ("image", "tts", "audio", "live", "transcribe", "embedding",
+           "robotics", "computer-use", "omni", "translate", "customtools")
+MAX_TRIES = 6
+
+
+def read_api_key() -> str:
+    if not KEY_FILE.exists():
+        raise RuntimeError(f"找不到 {KEY_FILE}\n請建立此檔案並貼上你的 Gemini API KEY。")
+    for line in KEY_FILE.read_text(encoding="utf-8-sig").splitlines():
+        if line.strip():
+            return line.strip()
+    raise RuntimeError("api_key.txt 是空的。")
+
+
+def read_clipboard_image() -> bytes:
+    data = ImageGrab.grabclipboard()
+    # 在檔案總管「複製圖片檔」時，剪貼簿拿到的是路徑清單
+    if isinstance(data, list):
+        for path in data:
+            try:
+                data = Image.open(path)
+                break
+            except OSError:
+                continue
+    if not isinstance(data, Image.Image):
+        raise RuntimeError("剪貼簿中沒有圖片，請先截圖 (Win+Shift+S) 或複製圖片。")
+    buffer = io.BytesIO()
+    data.convert("RGB").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def model_rank(name: str):
+    """排序鍵：Flash 優先 → 正式版優先 → 非 lite 優先 → 版本新者優先"""
+    match = re.match(r"gemini-(\d+(?:\.\d+)?)", name)
+    version = float(match.group(1)) if match else 0.0
+    return ("flash" in name, "preview" not in name and "exp" not in name,
+            "lite" not in name, version)
+
+
+def find_models(client) -> list[str]:
+    names = []
+    for model in client.models.list():
+        name = model.name.removeprefix("models/")
+        if ("generateContent" in (model.supported_actions or [])
+                and name.startswith("gemini-")
+                and not any(word in name for word in EXCLUDE)):
+            names.append(name)
+    if not names:
+        raise RuntimeError("這組 API KEY 找不到可用的 Gemini 模型。")
+    return sorted(names, key=model_rank, reverse=True)
+
+
+def recognize(client, image: bytes) -> str:
+    last_error = None
+    for name in find_models(client)[:MAX_TRIES]:
+        print(f"使用模型：{name}")
+        try:
+            response = client.models.generate_content(
+                model=name,
+                contents=[types.Part.from_bytes(data=image, mime_type="image/png"), PROMPT],
+            )
+            if response.text:
+                return response.text.strip()
+            last_error = "模型沒有回傳文字"
+        except errors.APIError as e:
+            # KEY 錯誤或沒有權限，換模型也沒用
+            if e.code in (401, 403) or "API key" in str(e):
+                raise RuntimeError(f"API KEY 無效或沒有權限：{e.message}") from e
+            last_error = f"{e.code} {e.message}"
+        print(f"  失敗（{last_error}），改試下一個模型")
+    raise RuntimeError(f"所有模型都失敗，最後錯誤：{last_error}")
+
+
+def main() -> None:
+    image = read_clipboard_image()
+    client = genai.Client(api_key=read_api_key())
+    text = recognize(client, image)
+    if text == "[NO_TEXT]":
+        print("圖片中沒有辨識到文字。")
+        return
+    OUTPUT_FILE.write_text(text, encoding="utf-8-sig")
+    pyperclip.copy(text)
+    print(f"\n----- 辨識結果 -----\n{text}\n--------------------")
+    print(f"已複製到剪貼簿，並儲存到 {OUTPUT_FILE}")
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        main()
+    except Exception as e:
+        print(f"\n錯誤：{e}")
+    try:
+        input("\n按 Enter 結束...")
+    except EOFError:
+        pass
