@@ -1,1 +1,44 @@
+name: Build EXE
 
+on:
+  push:
+    branches: [main]
+    paths: ["**.py", "requirements.txt", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-exe
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Build
+        run: pyinstaller --onefile --name ClipboardOCR main.py
+
+      # 不使用 upload-artifact，直接放到 Release，只保留最新一份
+      - name: Publish latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release delete latest --yes --cleanup-tag
+          fi
+          gh release create latest dist/ClipboardOCR.exe \
+            --target "$GITHUB_SHA" --latest \
+            --title "最新版本" \
+            --notes "Commit: $GITHUB_SHA"
