@@ -10,14 +10,19 @@ from google import genai
 from google.genai import errors, types
 from PIL import Image, ImageGrab
 
+from table import copy_table, parse_table, to_tsv
+
 # 打包成 exe 後以 exe 所在資料夾為準，否則以程式檔所在資料夾為準
 BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 KEY_FILE = BASE_DIR / "api_key.txt"
 OUTPUT_FILE = BASE_DIR / "output.txt"
 
 PROMPT = (
-    "請將圖片中的所有文字完整轉錄出來。保留原本的語言、繁簡字體、換行與排版順序，"
-    "不要翻譯、不要摘要、不要加任何說明或 Markdown 標記。"
+    "請轉錄圖片中的所有文字。保留原本的語言與繁簡字體，不要翻譯、摘要或加任何說明。\n"
+    "如果圖片是表格：只輸出一個 HTML <table>，欄列要與圖片一致；"
+    "合併儲存格用 colspan / rowspan；儲存格內換行用 <br>；空白儲存格保留 <td></td>；"
+    "有底色的儲存格加上 bgcolor=\"#RRGGBB\"。\n"
+    "如果不是表格：輸出純文字，保留換行與排版順序，不要加 Markdown 標記。\n"
     "如果圖片中沒有文字，只回覆 [NO_TEXT]。"
 )
 
@@ -118,8 +123,13 @@ def main() -> None:
     if text == "[NO_TEXT]":
         print("圖片中沒有辨識到文字。")
         return
+    rows = parse_table(text)
+    if rows:
+        text = to_tsv(rows)
+        copy_table(rows)
+    else:
+        pyperclip.copy(text)
     OUTPUT_FILE.write_text(text, encoding="utf-8-sig")
-    pyperclip.copy(text)
     print(f"\n----- 辨識結果 -----\n{text}\n--------------------")
     print(f"已複製到剪貼簿，並儲存到 {OUTPUT_FILE}")
 
