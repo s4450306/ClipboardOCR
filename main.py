@@ -2,6 +2,7 @@
 import io
 import re
 import sys
+import time
 from pathlib import Path
 
 import pyperclip
@@ -23,7 +24,9 @@ PROMPT = (
 # 名稱含這些字的模型不是用來做一般圖片辨識
 EXCLUDE = ("image", "tts", "audio", "live", "transcribe", "embedding",
            "robotics", "computer-use", "omni", "translate", "customtools")
-MAX_TRIES = 6
+MAX_TRIES = 4
+TIMEOUT_MS = 60_000  # 單一請求最多等 60 秒
+MAX_SIDE = 2000      # 圖片長邊上限，縮小可加快上傳與辨識
 
 
 def read_api_key() -> str:
@@ -47,17 +50,20 @@ def read_clipboard_image() -> bytes:
                 continue
     if not isinstance(data, Image.Image):
         raise RuntimeError("剪貼簿中沒有圖片，請先截圖 (Win+Shift+S) 或複製圖片。")
+    data = data.convert("RGB")
+    data.thumbnail((MAX_SIDE, MAX_SIDE))  # 只會縮小，不會放大
+    print(f"圖片大小：{data.width} x {data.height}")
     buffer = io.BytesIO()
-    data.convert("RGB").save(buffer, format="PNG")
+    data.save(buffer, format="PNG")
     return buffer.getvalue()
 
 
 def model_rank(name: str):
-    """排序鍵：Flash 優先 → 正式版優先 → 非 lite 優先 → 版本新者優先"""
+    """排序鍵：Flash 優先 → 正式版優先 → lite 優先（較快） → 版本新者優先"""
     match = re.match(r"gemini-(\d+(?:\.\d+)?)", name)
     version = float(match.group(1)) if match else 0.0
     return ("flash" in name, "preview" not in name and "exp" not in name,
-            "lite" not in name, version)
+            "lite" in name, version)
 
 
 def find_models(client) -> list[str]:
@@ -75,14 +81,17 @@ def find_models(client) -> list[str]:
 
 def recognize(client, image: bytes) -> str:
     last_error = None
+    print("查詢可用模型...", flush=True)
     for name in find_models(client)[:MAX_TRIES]:
-        print(f"使用模型：{name}")
+        print(f"使用模型：{name}，辨識中...", flush=True)
+        start = time.time()
         try:
             response = client.models.generate_content(
                 model=name,
                 contents=[types.Part.from_bytes(data=image, mime_type="image/png"), PROMPT],
             )
             if response.text:
+                print(f"完成，耗時 {time.time() - start:.1f} 秒")
                 return response.text.strip()
             last_error = "模型沒有回傳文字"
         except errors.APIError as e:
@@ -90,13 +99,21 @@ def recognize(client, image: bytes) -> str:
             if e.code in (401, 403) or "API key" in str(e):
                 raise RuntimeError(f"API KEY 無效或沒有權限：{e.message}") from e
             last_error = f"{e.code} {e.message}"
+        except Exception as e:  # 逾時、網路中斷等
+            last_error = f"連線失敗或逾時：{type(e).__name__}"
         print(f"  失敗（{last_error}），改試下一個模型")
     raise RuntimeError(f"所有模型都失敗，最後錯誤：{last_error}")
 
 
 def main() -> None:
     image = read_clipboard_image()
-    client = genai.Client(api_key=read_api_key())
+    client = genai.Client(
+        api_key=read_api_key(),
+        http_options=types.HttpOptions(
+            timeout=TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),  # 失敗直接換模型
+        ),
+    )
     text = recognize(client, image)
     if text == "[NO_TEXT]":
         print("圖片中沒有辨識到文字。")
